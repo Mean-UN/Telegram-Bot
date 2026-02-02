@@ -1,15 +1,18 @@
 import os
 import logging
 import tempfile
+import hashlib
 import shutil
 import re
 import asyncio
 import json
+from urllib.parse import urlparse, parse_qs, unquote, urlunparse
 from urllib.parse import quote_plus
 from datetime import datetime
 import pathlib
 from pathlib import Path
 import aiohttp
+import sys
 from dotenv import load_dotenv
 
 import yt_dlp
@@ -19,6 +22,8 @@ import pytesseract
 
 from telegram import Update, InputFile, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.request import HTTPXRequest
+from telegram.error import Conflict
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -37,6 +42,19 @@ MIN_VALID_BYTES = 1 * 1024 * 1024
 YTINFO_TIMEOUT = int(os.getenv("YTINFO_TIMEOUT", "25"))
 YTINFO_SCAN = int(os.getenv("YTINFO_SCAN", "30"))
 AUTO_AI = os.getenv("AUTO_AI", "0") == "1"
+FB_GRAPH_TOKEN = os.getenv("FB_GRAPH_TOKEN")
+FB_GRAPH_VERSION = os.getenv("FB_GRAPH_VERSION", "v19.0")
+FB_GRAPH_FIELDS_URL = os.getenv("FB_GRAPH_FIELDS_URL", "engagement,og_object")
+FB_GRAPH_FIELDS_PAGE = os.getenv(
+    "FB_GRAPH_FIELDS_PAGE",
+    "name,about,fan_count,followers_count,link",
+)
+FB_GRAPH_FIELDS_VIDEO = os.getenv(
+    "FB_GRAPH_FIELDS_VIDEO",
+    "title,description,permalink_url,created_time,length",
+)
+ALBUMS_LIMIT = int(os.getenv("ALBUMS_LIMIT", "8"))
+ALBUM_POSTS_LIMIT = int(os.getenv("ALBUM_POSTS_LIMIT", "5"))
 
 if TESSERACT_CMD:
     pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
@@ -427,6 +445,318 @@ def fmt_date(dt):
     if not dt:
         return "N/A"
     return dt.strftime("%d %b %Y")
+
+
+def fmt_duration(seconds):
+    if seconds is None:
+        return "N/A"
+    try:
+        seconds = int(seconds)
+    except Exception:
+        return "N/A"
+    h = seconds // 3600
+    m = (seconds % 3600) // 60
+    s = seconds % 60
+    if h:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def normalize_facebook_url(raw_url: str) -> str:
+    if not raw_url:
+        return raw_url
+    try:
+        parsed = urlparse(raw_url)
+    except Exception:
+        return raw_url
+    qs = parse_qs(parsed.query)
+    # If share_url is provided, prefer it.
+    for key in ("share_url", "u"):
+        if key in qs and qs[key]:
+            return normalize_facebook_url(unquote(qs[key][0]))
+    # Strip query/fragment for cleaner URL
+    cleaned = parsed._replace(query="", fragment="")
+    return urlunparse(cleaned)
+
+
+def cookie_header_for_domain(domain: str):
+    if not YTDLP_COOKIES:
+        return None
+    try:
+        path = Path(YTDLP_COOKIES)
+        if not path.exists():
+            return None
+        cookies = []
+        with path.open("r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split("\t")
+                if len(parts) < 7:
+                    continue
+                c_domain, _, _, _, _, name, value = parts[:7]
+                if c_domain.lstrip(".").endswith(domain):
+                    cookies.append(f"{name}={value}")
+        return "; ".join(cookies) if cookies else None
+    except Exception:
+        return None
+
+
+def normalize_fb_watch_url(url: str) -> str:
+    if not url:
+        return url
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return url
+    qs = parse_qs(parsed.query)
+    if "v" in qs and qs["v"]:
+        vid = qs["v"][0]
+        return f"https://www.facebook.com/watch/?v={vid}"
+    return url
+
+
+def is_facebook_video_url(url: str) -> bool:
+    if not url:
+        return False
+    u = url.lower()
+    return any(
+        token in u
+        for token in (
+            "/watch",
+            "story.php",
+            "/videos/",
+            "/reel/",
+            "/posts/",
+        )
+    )
+
+
+def extract_fb_ids(url: str):
+    if not url:
+        return None, None
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return None, None
+    qs = parse_qs(parsed.query)
+    story_fbid = None
+    page_id = None
+    if "story_fbid" in qs:
+        story_fbid = qs["story_fbid"][0]
+    if "id" in qs:
+        page_id = qs["id"][0]
+    return story_fbid, page_id
+
+
+def extract_canonical_url(html: str):
+    if not html:
+        return None
+    m = re.search(r'<meta property="og:url" content="([^"]+)"', html, re.IGNORECASE)
+    if m:
+        return m.group(1)
+    m = re.search(r'<link rel="canonical" href="([^"]+)"', html, re.IGNORECASE)
+    if m:
+        return m.group(1)
+    return None
+
+
+def extract_facebook_albums(html: str, limit: int = 8):
+    if not html:
+        return []
+    albums = []
+    # Try to catch album links like /media/set/?set=... or /album/...
+    patterns = [
+        r'href="([^"]+media/set/[^"]+)"[^>]*>([^<]+)<',
+        r'href="([^"]+/album/[^"]+)"[^>]*>([^<]+)<',
+        r'href="([^"]+photos/[^"]*set=[^"]+)"[^>]*>([^<]+)<',
+        r'href="([^"]+photos/[^"]*album[^"]+)"[^>]*>([^<]+)<',
+    ]
+    for pat in patterns:
+        for m in re.finditer(pat, html, re.IGNORECASE):
+            url = m.group(1)
+            name = m.group(2).strip()
+            if not name or name.lower() == "album":
+                continue
+            if url.startswith("/"):
+                url = "https://www.facebook.com" + url
+            if "facebook.com" not in url:
+                continue
+            albums.append((name, url))
+            if len(albums) >= limit:
+                return albums
+    return albums
+
+
+def extract_fb_album_post_links(html: str, limit: int = 5):
+    if not html:
+        return []
+    links = []
+    # Match photo posts and photo.php links
+    patterns = [
+        r'href="([^"]+/photo\.php\?[^"]+)"',
+        r'href="([^"]+/photos/[^"]+)"',
+    ]
+    for pat in patterns:
+        for m in re.finditer(pat, html, re.IGNORECASE):
+            url = m.group(1)
+            if url.startswith("/"):
+                url = "https://www.facebook.com" + url
+            if url not in links:
+                links.append(url)
+            if len(links) >= limit:
+                return links
+    return links
+
+
+async def fb_graph_get(path: str, params: dict):
+    if not FB_GRAPH_TOKEN:
+        return None
+    base = "https://graph.facebook.com"
+    version = FB_GRAPH_VERSION.strip("/")
+    if version:
+        base = f"{base}/{version}"
+    url = f"{base}/{path.lstrip('/')}" if path else f"{base}/"
+    params = dict(params)
+    params["access_token"] = FB_GRAPH_TOKEN
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, params=params, timeout=15) as resp:
+                try:
+                    data = await resp.json()
+                except Exception:
+                    data = None
+                if resp.status != 200:
+                    return {"_error": data, "_status": resp.status}
+                return data
+    except Exception:
+        return None
+
+
+async def fb_graph_url_lookup(url: str):
+    if not FB_GRAPH_TOKEN:
+        return None
+    return await fb_graph_get("", {"id": url, "fields": FB_GRAPH_FIELDS_URL})
+
+
+async def fb_graph_object_get(obj_id: str, fields: str):
+    if not FB_GRAPH_TOKEN or not obj_id:
+        return None
+    return await fb_graph_get(obj_id, {"fields": fields})
+
+
+async def resolve_facebook_url(url: str) -> str:
+    if not url:
+        return url
+    headers = {"User-Agent": "Mozilla/5.0"}
+    cookie_header = cookie_header_for_domain("facebook.com")
+    if cookie_header:
+        headers["Cookie"] = cookie_header
+    try:
+        async with aiohttp.ClientSession() as session:
+            try:
+                async with session.head(url, headers=headers, allow_redirects=True, timeout=15) as resp:
+                    final_url = str(resp.url)
+            except Exception:
+                async with session.get(url, headers=headers, allow_redirects=True, timeout=15) as resp:
+                    final_url = str(resp.url)
+                    if final_url:
+                        try:
+                            html = await resp.text()
+                            canonical = extract_canonical_url(html)
+                            if canonical:
+                                final_url = canonical
+                        except Exception:
+                            pass
+    except Exception:
+        return url
+    if "facebook.com/login" in final_url:
+        return final_url
+    # Normalize to www.facebook.com
+    try:
+        parsed = urlparse(final_url)
+        if parsed.netloc.endswith("facebook.com") and parsed.netloc != "www.facebook.com":
+            parsed = parsed._replace(netloc="www.facebook.com")
+            return urlunparse(parsed)
+    except Exception:
+        pass
+    return final_url
+
+
+async def fetch_fb_video_stats(url: str):
+    if not url:
+        return None, None, None, None, None
+    url = normalize_fb_watch_url(url)
+    # Prefer web.facebook.com for richer metadata
+    try:
+        parsed = urlparse(url)
+        if parsed.netloc.endswith("facebook.com") and parsed.netloc != "web.facebook.com":
+            parsed = parsed._replace(netloc="web.facebook.com")
+            url = urlunparse(parsed)
+    except Exception:
+        pass
+    headers = {"User-Agent": "Mozilla/5.0"}
+    cookie_header = cookie_header_for_domain("facebook.com")
+    if cookie_header:
+        headers["Cookie"] = cookie_header
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers=headers, timeout=15) as resp:
+                if resp.status != 200:
+                    return None, None, None, None, None
+                html = await resp.text()
+    except Exception:
+        return None, None, None, None, None
+
+    title = None
+    description = None
+    view_count = None
+    like_count = None
+    comment_count = None
+
+    m = re.search(r'<meta property="og:title" content="([^"]+)"', html, re.IGNORECASE)
+    if m:
+        title = m.group(1)
+    m = re.search(r'<meta property="og:description" content="([^"]+)"', html, re.IGNORECASE)
+    if m:
+        description = m.group(1)
+    if not title:
+        m = re.search(r"<title>([^<]+)</title>", html, re.IGNORECASE)
+        if m:
+            title = m.group(1).replace(" | Facebook", "").strip()
+    if (not title) or title.strip().lower() == "facebook":
+        if description:
+            title = description
+
+    # Try JSON counts if present (multiple possible keys)
+    m = re.search(r'"view_count"\s*:\s*([0-9]+)', html)
+    if m:
+        view_count = int(m.group(1))
+    if view_count is None:
+        m = re.search(r'"video_view_count"\s*:\s*([0-9]+)', html)
+        if m:
+            view_count = int(m.group(1))
+    if view_count is None:
+        m = re.search(r'"total_view_count"\s*:\s*([0-9]+)', html)
+        if m:
+            view_count = int(m.group(1))
+    m = re.search(r'"reaction_count"\s*:\s*([0-9]+)', html)
+    if m:
+        like_count = int(m.group(1))
+    if like_count is None:
+        m = re.search(r'"total_reaction_count"\s*:\s*([0-9]+)', html)
+        if m:
+            like_count = int(m.group(1))
+    m = re.search(r'"comment_count"\s*:\s*([0-9]+)', html)
+    if m:
+        comment_count = int(m.group(1))
+    if comment_count is None:
+        m = re.search(r'"total_comment_count"\s*:\s*([0-9]+)', html)
+        if m:
+            comment_count = int(m.group(1))
+
+    return title, description, view_count, like_count, comment_count
 
 
 async def download_direct(url: str, download_dir: str) -> Path:
@@ -944,27 +1274,571 @@ async def ytdw_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def fbinfo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text("Usage: /fbinfo <url or name>")
+        await update.message.reply_text("Usage: /fbinfo <facebook url>")
         return
     query = " ".join(context.args).strip()
     if not is_url(query):
         await update.message.reply_text("Facebook info needs a URL.")
         return
-    url = query
+    url = await resolve_facebook_url(normalize_facebook_url(query))
     loading = await update.message.reply_text("Loading...")
     await update.message.chat.send_action(action="typing")
-    try:
-        info = await asyncio.to_thread(ytdl_extract_info, url)
-        text = (
-            f"Title: {info.get('title')}\n"
-            f"Uploader: {info.get('uploader')}\n"
-            f"Duration: {info.get('duration')}s\n"
-            f"Webpage: {info.get('webpage_url')}\n"
+    if "facebook.com/login" in url:
+        await loading.edit_text(
+            "This Facebook link requires login. Provide a public link or set YTDLP_COOKIES to a logged-in cookie file."
         )
-        await loading.edit_text(text)
+        return
+    # If it's a profile/page (not a video), skip yt-dlp and return basic page info.
+    graph_url_info = await fb_graph_url_lookup(url) if FB_GRAPH_TOKEN else None
+    if not is_facebook_video_url(url):
+        try:
+            headers = {"User-Agent": "Mozilla/5.0"}
+            cookie_header = cookie_header_for_domain("facebook.com")
+            if cookie_header:
+                headers["Cookie"] = cookie_header
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, headers=headers, timeout=15) as resp:
+                    if resp.status != 200:
+                        raise RuntimeError("Page not accessible")
+                    html = await resp.text()
+            canonical = extract_canonical_url(html)
+            if canonical:
+                url = canonical
+            data = extract_json_object(html, "ytInitialData")
+            name = None
+            if data:
+                for renderer in find_key_recursively(data, {"profileHeaderRenderer", "pageHeaderRenderer"}):
+                    if isinstance(renderer, dict):
+                        name = extract_text(renderer.get("title"))
+                        if name:
+                            break
+            if not name:
+                m = re.search(r'<meta property="og:title" content="([^"]+)"', html, re.IGNORECASE)
+                if m:
+                    name = m.group(1)
+            description = None
+            m = re.search(r'<meta property="og:description" content="([^"]+)"', html, re.IGNORECASE)
+            if m:
+                description = m.group(1)
+            followers = None
+            following = None
+            # Try to extract follower/following counts from description or raw HTML
+            search_text = description or ""
+            if not search_text:
+                search_text = html
+            m = re.search(r"([0-9][0-9,\\.]*\\s*[KMB]?)\\s+followers", search_text, re.IGNORECASE)
+            if m:
+                followers = parse_number_from_text(m.group(1))
+            m = re.search(r"([0-9][0-9,\\.]*\\s*[KMB]?)\\s+following", search_text, re.IGNORECASE)
+            if m:
+                following = parse_number_from_text(m.group(1))
+            image = None
+            m = re.search(r'<meta property="og:image" content="([^"]+)"', html, re.IGNORECASE)
+            if m:
+                image = m.group(1)
+            if not name:
+                m = re.search(r"<title>([^<]+)</title>", html, re.IGNORECASE)
+                if m:
+                    name = m.group(1).replace(" | Facebook", "").strip()
+            if not name or name.strip().lower() == "facebook":
+                try:
+                    path = urlparse(url).path.strip("/").split("/")[0]
+                    if path:
+                        name = path
+                except Exception:
+                    pass
+            # Graph API page fallback
+            if graph_url_info and isinstance(graph_url_info, dict):
+                og = graph_url_info.get("og_object") or {}
+                og_id = og.get("id")
+                page_info = await fb_graph_object_get(og_id, FB_GRAPH_FIELDS_PAGE) if og_id else None
+                if page_info:
+                    name = page_info.get("name") or name
+                    description = page_info.get("about") or description
+                    followers = page_info.get("followers_count") or page_info.get("fan_count") or followers
+            if FB_GRAPH_TOKEN and name:
+                page_info = await fb_graph_object_get(name, FB_GRAPH_FIELDS_PAGE)
+                if page_info:
+                    name = page_info.get("name") or name
+                    description = page_info.get("about") or description
+                    followers = page_info.get("followers_count") or page_info.get("fan_count") or followers
+            # Try to fetch albums page for public albums
+            albums = []
+            album_details = []
+            try:
+                albums_url = url.rstrip("/") + "/photos_albums"
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(albums_url, headers=headers, timeout=15) as resp:
+                        if resp.status == 200:
+                            albums_html = await resp.text()
+                            albums = extract_facebook_albums(albums_html, limit=ALBUMS_LIMIT)
+                    for aname, aurl in albums:
+                        try:
+                            async with session.get(aurl, headers=headers, timeout=15) as aresp:
+                                if aresp.status != 200:
+                                    album_details.append((aname, aurl, []))
+                                    continue
+                                ahtml = await aresp.text()
+                                links = extract_fb_album_post_links(ahtml, limit=ALBUM_POSTS_LIMIT)
+                                album_details.append((aname, aurl, links))
+                        except Exception:
+                            album_details.append((aname, aurl, []))
+            except Exception:
+                albums = []
+                album_details = []
+            requester = update.effective_user.full_name if update.effective_user else "Unknown"
+            fetched_at = datetime.now().strftime("%d %b %Y %H:%M:%S")
+            lines = [
+                "📘 Facebook Page Information",
+                "━━━━━━━━━━━━━━━━━━━━━━",
+                "",
+                "📝 Details",
+                f"📌 Name: {name or 'N/A'}",
+                f"🔗 URL: {url}",
+            ]
+            if followers is not None:
+                lines.append(f"👥 Followers: {fmt_int(followers)}")
+            if following is not None:
+                lines.append(f"👣 Following: {fmt_int(following)}")
+            if image:
+                lines.append(f"🖼️ Image: {image}")
+            if description:
+                lines.extend(["", "📄 About", description.strip()])
+            if albums:
+                lines.extend(["", "📷 Albums"])
+                for idx, (aname, aurl) in enumerate(albums, start=1):
+                    lines.append(f"{idx}. {aname} — {aurl}")
+                    for dname, daurl, dlinks in album_details:
+                        if daurl == aurl and dlinks:
+                            for lidx, link in enumerate(dlinks, start=1):
+                                lines.append(f"   {idx}.{lidx} {link}")
+            lines.extend([
+                "",
+                "━━━━━━━━━━━━━━━━━━━━━━",
+                f"🔍 Requested by: {requester}",
+                f"🕒 Fetched at: {fetched_at}",
+            ])
+            reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🌐 Open Page", url=url)]])
+            await loading.edit_text("\n".join(lines), reply_markup=reply_markup)
+            return
+        except Exception:
+            logger.exception("fbinfo page fallback failed")
+            # Try Graph API page lookup if available, otherwise send a minimal response.
+            name = None
+            description = None
+            followers = None
+            if graph_url_info and isinstance(graph_url_info, dict):
+                og = graph_url_info.get("og_object") or {}
+                og_id = og.get("id")
+                page_info = await fb_graph_object_get(og_id, FB_GRAPH_FIELDS_PAGE) if og_id else None
+                if page_info:
+                    name = page_info.get("name")
+                    description = page_info.get("about")
+                    followers = page_info.get("followers_count") or page_info.get("fan_count")
+            requester = update.effective_user.full_name if update.effective_user else "Unknown"
+            fetched_at = datetime.now().strftime("%d %b %Y %H:%M:%S")
+            lines = [
+                "📘 Facebook Page Information",
+                "━━━━━━━━━━━━━━━━━━━━━━",
+                "",
+                "📝 Details",
+                f"📌 Name: {name or 'N/A'}",
+                f"👥 Followers: {fmt_int(followers)}",
+                f"🔗 URL: {url}",
+            ]
+            if description:
+                lines.extend(["", "📄 About", description.strip()])
+            lines.extend([
+                "",
+                "━━━━━━━━━━━━━━━━━━━━━━",
+                f"🔍 Requested by: {requester}",
+                f"🕒 Fetched at: {fetched_at}",
+            ])
+            reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🌐 Open Page", url=url)]])
+            await loading.edit_text("\n".join(lines), reply_markup=reply_markup)
+            return
+    try:
+        info = await asyncio.wait_for(
+            asyncio.to_thread(ytdl_extract_info, url),
+            timeout=YTINFO_TIMEOUT,
+        )
+        title = info.get("fulltitle") or info.get("title")
+        if title and title.strip().lower() == "facebook":
+            title = info.get("description") or title
+        uploader = info.get("uploader") or info.get("channel")
+        duration = fmt_duration(info.get("duration"))
+        views = fmt_int(info.get("view_count"))
+        likes = fmt_int(info.get("like_count"))
+        comments = fmt_int(info.get("comment_count"))
+        webpage = info.get("webpage_url") or url
+        uploader_url = info.get("uploader_url")
+        info_type = info.get("_type")
+        shares = None
+
+        if (views == "N/A" or likes == "N/A" or comments == "N/A") and "facebook.com" in webpage:
+            t2, desc2, v2, l2, c2 = await fetch_fb_video_stats(webpage)
+            if (title is None or title.strip().lower() == "facebook") and (t2 or desc2):
+                title = t2 or desc2
+            if views == "N/A" and v2 is not None:
+                views = fmt_int(v2)
+            if likes == "N/A" and l2 is not None:
+                likes = fmt_int(l2)
+            if comments == "N/A" and c2 is not None:
+                comments = fmt_int(c2)
+        # Graph API URL lookup for engagement/title
+        if graph_url_info and isinstance(graph_url_info, dict):
+            og = graph_url_info.get("og_object") or {}
+            if (not title) or title.strip().lower() == "facebook":
+                title = og.get("title") or og.get("description") or title
+            engagement = graph_url_info.get("engagement") or {}
+            if likes == "N/A" and engagement.get("reaction_count") is not None:
+                likes = fmt_int(engagement.get("reaction_count"))
+            if comments == "N/A" and engagement.get("comment_count") is not None:
+                comments = fmt_int(engagement.get("comment_count"))
+            if engagement.get("share_count") is not None:
+                shares = fmt_int(engagement.get("share_count"))
+            og_id = og.get("id")
+            if og_id:
+                video_info = await fb_graph_object_get(og_id, FB_GRAPH_FIELDS_VIDEO)
+                if video_info:
+                    title = video_info.get("title") or title
+                    # Some APIs may include views under different keys
+                    for key in ("views", "view_count", "video_view_count"):
+                        if views == "N/A" and video_info.get(key) is not None:
+                            views = fmt_int(video_info.get(key))
+        # Graph API object lookup using story_fbid if present
+        if FB_GRAPH_TOKEN and ("N/A" in {likes, comments}):
+            story_fbid, _ = extract_fb_ids(webpage)
+            if story_fbid:
+                obj = await fb_graph_object_get(
+                    story_fbid,
+                    "reactions.summary(true),comments.summary(true),permalink_url",
+                )
+                if obj:
+                    reactions = obj.get("reactions", {}).get("summary", {})
+                    comms = obj.get("comments", {}).get("summary", {})
+                    if likes == "N/A" and reactions.get("total_count") is not None:
+                        likes = fmt_int(reactions.get("total_count"))
+                    if comments == "N/A" and comms.get("total_count") is not None:
+                        comments = fmt_int(comms.get("total_count"))
+
+        requester = update.effective_user.full_name if update.effective_user else "Unknown"
+        fetched_at = datetime.now().strftime("%d %b %Y %H:%M:%S")
+
+        header = "📘 Facebook Information"
+        if info_type and info_type in {"playlist", "multi_video", "channel"}:
+            header = "📘 Facebook Page Information"
+        elif duration != "N/A":
+            header = "📘 Facebook Video Information"
+
+        lines = [
+            header,
+            "━━━━━━━━━━━━━━━━━━━━━━",
+            "",
+            "📝 Details",
+            f"📌 Title: {title or 'N/A'}",
+            f"👤 Uploader/Page: {uploader or 'N/A'}",
+            f"⏱️ Duration: {duration}",
+        ]
+        if views != "N/A":
+            lines.append(f"👁️ Views: {views}")
+        if likes != "N/A":
+            lines.append(f"👍 Likes: {likes}")
+        if comments != "N/A":
+            lines.append(f"💬 Comments: {comments}")
+        if shares:
+            lines.append(f"🔁 Shares: {shares}")
+        lines.extend([
+            f"🔗 URL: {webpage}",
+            "",
+            "━━━━━━━━━━━━━━━━━━━━━━",
+            f"🔍 Requested by: {requester}",
+            f"🕒 Fetched at: {fetched_at}",
+        ])
+
+        buttons = []
+        if webpage:
+            label = "▶️ Open Video" if duration != "N/A" else "🌐 Open Page"
+            buttons.append([InlineKeyboardButton(label, url=webpage)])
+        if uploader_url and uploader_url != webpage:
+            buttons.append([InlineKeyboardButton("👤 Open Page", url=uploader_url)])
+        reply_markup = InlineKeyboardMarkup(buttons) if buttons else None
+
+        await loading.edit_text("\n".join(lines), reply_markup=reply_markup)
+    except asyncio.TimeoutError:
+        await loading.edit_text("Timed out while fetching info. Try again or use a direct Facebook video URL.")
     except Exception as e:
+        # Fallback for unsupported profile/page URLs
+        msg = str(e)
+        if "Unsupported URL" in msg:
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15) as resp:
+                        if resp.status != 200:
+                            raise RuntimeError("Page not accessible")
+                        html = await resp.text()
+                data = extract_json_object(html, "ytInitialData")
+                name = None
+                if data:
+                    for renderer in find_key_recursively(data, {"profileHeaderRenderer", "pageHeaderRenderer"}):
+                        if isinstance(renderer, dict):
+                            name = extract_text(renderer.get("title"))
+                            if name:
+                                break
+                if not name:
+                    m = re.search(r"<title>([^<]+)</title>", html, re.IGNORECASE)
+                    if m:
+                        name = m.group(1).replace(" | Facebook", "").strip()
+                if not name:
+                    # Derive from URL path if needed
+                    try:
+                        path = urlparse(url).path.strip("/").split("/")[0]
+                        name = path if path else None
+                    except Exception:
+                        name = None
+                requester = update.effective_user.full_name if update.effective_user else "Unknown"
+                fetched_at = datetime.now().strftime("%d %b %Y %H:%M:%S")
+                lines = [
+                    "📘 Facebook Page Information",
+                    "━━━━━━━━━━━━━━━━━━━━━━",
+                    "",
+                    "📝 Details",
+                    f"📌 Name: {name or 'N/A'}",
+                    f"🔗 URL: {url}",
+                    "",
+                    "━━━━━━━━━━━━━━━━━━━━━━",
+                    f"🔍 Requested by: {requester}",
+                    f"🕒 Fetched at: {fetched_at}",
+                ]
+                reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🌐 Open Page", url=url)]])
+                await loading.edit_text("\n".join(lines), reply_markup=reply_markup)
+                return
+            except Exception:
+                logger.exception("fbinfo fallback failed")
         logger.exception("fbinfo failed")
         await loading.edit_text(f"Error getting info: {e}")
+
+
+async def fbdebug_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Usage: /fbdebug <facebook url>")
+        return
+    query = " ".join(context.args).strip()
+    if not is_url(query):
+        await update.message.reply_text("Facebook debug needs a URL.")
+        return
+    url = await resolve_facebook_url(normalize_facebook_url(query))
+    loading = await update.message.reply_text("Debugging...")
+    await update.message.chat.send_action(action="typing")
+    try:
+        info = await asyncio.wait_for(
+            asyncio.to_thread(ytdl_extract_info, url),
+            timeout=YTINFO_TIMEOUT,
+        )
+        keys = [
+            "id",
+            "title",
+            "fulltitle",
+            "description",
+            "uploader",
+            "uploader_id",
+            "uploader_url",
+            "view_count",
+            "like_count",
+            "comment_count",
+            "webpage_url",
+        ]
+        lines = ["🧪 fbdebug (yt-dlp fields)"]
+        for k in keys:
+            v = info.get(k)
+            lines.append(f"{k}: {v}")
+        if FB_GRAPH_TOKEN:
+            graph = await fb_graph_url_lookup(url)
+            lines.append("")
+            lines.append("🧪 fbdebug (graph url lookup)")
+            lines.append(f"graph_ok: {bool(graph) and not (isinstance(graph, dict) and graph.get('_error'))}")
+            if isinstance(graph, dict):
+                if graph.get("_error"):
+                    lines.append(f"graph_status: {graph.get('_status')}")
+                    lines.append(f"graph_error: {graph.get('_error')}")
+                    await loading.edit_text("\n".join(lines))
+                    return
+                og = graph.get("og_object") or {}
+                engagement = graph.get("engagement") or {}
+                lines.append(f"og_id: {og.get('id')}")
+                lines.append(f"og_title: {og.get('title')}")
+                lines.append(f"og_description: {og.get('description')}")
+                lines.append(f"reaction_count: {engagement.get('reaction_count')}")
+                lines.append(f"comment_count: {engagement.get('comment_count')}")
+                lines.append(f"share_count: {engagement.get('share_count')}")
+        await loading.edit_text("\n".join(lines))
+    except Exception as e:
+        await loading.edit_text(f"fbdebug error: {e}")
+
+
+async def fbgraph_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Usage: /fbgraph <object_id>")
+        return
+    if not FB_GRAPH_TOKEN:
+        await update.message.reply_text("FB_GRAPH_TOKEN not set in .env.")
+        return
+    obj_id = context.args[0].strip()
+    loading = await update.message.reply_text("Querying Graph API...")
+    await update.message.chat.send_action(action="typing")
+    try:
+        video_info = await fb_graph_object_get(obj_id, FB_GRAPH_FIELDS_VIDEO)
+        if not video_info:
+            await loading.edit_text("Graph API returned no data. Check permissions or object ID.")
+            return
+        title = video_info.get("title") or video_info.get("description")
+        permalink = video_info.get("permalink_url")
+        created = video_info.get("created_time")
+        length = video_info.get("length")
+        views = None
+        for key in ("views", "view_count", "video_view_count"):
+            if video_info.get(key) is not None:
+                views = video_info.get(key)
+                break
+        lines = [
+            "📘 Facebook Graph Info",
+            "━━━━━━━━━━━━━━━━━━━━━━",
+            "",
+            f"🆔 ID: {obj_id}",
+            f"📌 Title: {title or 'N/A'}",
+            f"👁️ Views: {fmt_int(views) if views is not None else 'N/A'}",
+            f"📅 Created: {created or 'N/A'}",
+            f"⏱️ Length: {length or 'N/A'}",
+            f"🔗 URL: {permalink or 'N/A'}",
+        ]
+        await loading.edit_text("\n".join(lines))
+    except Exception as e:
+        await loading.edit_text(f"fbgraph error: {e}")
+
+
+async def fbgraphme_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not FB_GRAPH_TOKEN:
+        await update.message.reply_text("FB_GRAPH_TOKEN not set in .env.")
+        return
+    loading = await update.message.reply_text("Checking Graph API token...")
+    await update.message.chat.send_action(action="typing")
+    try:
+        me = await fb_graph_object_get("me", "id,name")
+        perms = await fb_graph_get("me/permissions", {})
+        lines = ["🧪 fbgraphme"]
+        if me:
+            lines.append(f"id: {me.get('id')}")
+            lines.append(f"name: {me.get('name')}")
+        if perms and isinstance(perms, dict):
+            data = perms.get("data") or []
+            if data:
+                lines.append("permissions:")
+                for p in data:
+                    lines.append(f"- {p.get('permission')}: {p.get('status')}")
+        await loading.edit_text("\n".join(lines))
+    except Exception as e:
+        await loading.edit_text(f"fbgraphme error: {e}")
+
+
+async def fbalbums_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Usage: /fbalbums <facebook page url>")
+        return
+    query = " ".join(context.args).strip()
+    if not is_url(query):
+        await update.message.reply_text("Facebook albums needs a page URL.")
+        return
+    url = await resolve_facebook_url(normalize_facebook_url(query))
+    loading = await update.message.reply_text("Fetching albums...")
+    await update.message.chat.send_action(action="typing")
+    try:
+        headers = {"User-Agent": "Mozilla/5.0"}
+        cookie_header = cookie_header_for_domain("facebook.com")
+        if cookie_header:
+            headers["Cookie"] = cookie_header
+        async with aiohttp.ClientSession() as session:
+            albums_html = None
+            album_urls = [
+                url.rstrip("/") + "/photos_albums",
+                url.rstrip("/") + "/photos",
+                url.rstrip("/") + "/photos?tab=albums",
+                url.rstrip("/") + "/photos?tab=album",
+                "https://mbasic.facebook.com" + urlparse(url).path.rstrip("/") + "/photos",
+            ]
+            for au in album_urls:
+                try:
+                    async with session.get(au, headers=headers, timeout=20) as resp:
+                        if resp.status == 200:
+                            albums_html = await resp.text()
+                            if albums_html:
+                                break
+                except Exception:
+                    continue
+            if not albums_html:
+                await loading.edit_text("No public albums found or page is not accessible.")
+                return
+            albums = extract_facebook_albums(albums_html, limit=ALBUMS_LIMIT)
+            if not albums:
+                await loading.edit_text("No public albums found.")
+                return
+            lines = ["📷 Facebook Albums", "━━━━━━━━━━━━━━━━━━━━━━", ""]
+            for idx, (aname, aurl) in enumerate(albums, start=1):
+                lines.append(f"{idx}. {aname} — {aurl}")
+                try:
+                    async with session.get(aurl, headers=headers, timeout=20) as aresp:
+                        if aresp.status == 200:
+                            ahtml = await aresp.text()
+                            links = extract_fb_album_post_links(ahtml, limit=ALBUM_POSTS_LIMIT)
+                            for lidx, link in enumerate(links, start=1):
+                                lines.append(f"   {idx}.{lidx} {link}")
+                except Exception:
+                    continue
+            await loading.edit_text("\n".join(lines))
+    except Exception as e:
+        await loading.edit_text(f"Albums error: {e}")
+
+
+async def fbalbum_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Usage: /fbalbum <album url>")
+        return
+    query = " ".join(context.args).strip()
+    if not is_url(query):
+        await update.message.reply_text("Album needs a URL.")
+        return
+    url = await resolve_facebook_url(normalize_facebook_url(query))
+    loading = await update.message.reply_text("Fetching album posts...")
+    await update.message.chat.send_action(action="typing")
+    try:
+        headers = {"User-Agent": "Mozilla/5.0"}
+        cookie_header = cookie_header_for_domain("facebook.com")
+        if cookie_header:
+            headers["Cookie"] = cookie_header
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers=headers, timeout=20) as resp:
+                if resp.status != 200:
+                    await loading.edit_text("Album not accessible.")
+                    return
+                html = await resp.text()
+        links = extract_fb_album_post_links(html, limit=200)
+        if not links:
+            await loading.edit_text("No posts found in this album (public access only).")
+            return
+        lines = [
+            "📷 Facebook Album Posts",
+            "━━━━━━━━━━━━━━━━━━━━━━",
+            f"Total posts found: {len(links)}",
+            "",
+        ]
+        for idx, link in enumerate(links, start=1):
+            lines.append(f"{idx}. {link}")
+        # Telegram message length limit, trim if needed
+        msg = "\n".join(lines)
+        if len(msg) > 3800:
+            msg = msg[:3800] + "\n... (truncated)"
+        await loading.edit_text(msg)
+    except Exception as e:
+        await loading.edit_text(f"Album error: {e}")
 
 
 async def fbdw_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -975,7 +1849,12 @@ async def fbdw_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_url(query):
         await update.message.reply_text("Facebook download needs a URL.")
         return
-    url = query
+    url = await resolve_facebook_url(normalize_facebook_url(query))
+    if "facebook.com/login" in url:
+        await update.message.reply_text(
+            "This Facebook link requires login. Provide a public link or set YTDLP_COOKIES to a logged-in cookie file."
+        )
+        return
     tmpdir = tempfile.mkdtemp(prefix="fbdl_")
     await update.message.reply_text("Downloading from Facebook, please wait...")
     try:
@@ -1010,13 +1889,48 @@ async def fbdw_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+_LOCK_FILE = None
+
+
+async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    err = context.error
+    if isinstance(err, Conflict):
+        logger.error("Conflict: another bot instance is running. Stop it and restart.")
+        try:
+            await context.application.stop()
+            await context.application.shutdown()
+        except Exception:
+            pass
+
+
 def main():
     if not TELEGRAM_TOKEN:
         logger.error("TELEGRAM_TOKEN not set. Exiting.")
         print("Set TELEGRAM_TOKEN in environment or .env file.")
         return
 
-    app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
+    # Prevent multiple instances polling at the same time.
+    token_hash = hashlib.sha256(TELEGRAM_TOKEN.encode("utf-8")).hexdigest()[:8]
+    lock_path = Path(tempfile.gettempdir()) / f"telegram_bot_{token_hash}.lock"
+    try:
+        global _LOCK_FILE
+        lock_file = lock_path.open("w")
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _LOCK_FILE = lock_file
+    except Exception:
+        print("Another bot instance is already running. Stop it before starting a new one.")
+        return
+
+    request = HTTPXRequest(connect_timeout=30, read_timeout=30, write_timeout=30, pool_timeout=30)
+    app = ApplicationBuilder().token(TELEGRAM_TOKEN).request(request).build()
+    app.add_error_handler(error_handler)
 
     app.add_handler(CommandHandler("ai", ai_handler))
     app.add_handler(CommandHandler("itt", itt_handler))
@@ -1025,6 +1939,11 @@ def main():
     app.add_handler(CommandHandler("ytinfo", ytinfo_handler))
     app.add_handler(CommandHandler("ytformats", ytlformats_handler))
     app.add_handler(CommandHandler("fbinfo", fbinfo_handler))
+    app.add_handler(CommandHandler("fbdebug", fbdebug_handler))
+    app.add_handler(CommandHandler("fbgraph", fbgraph_handler))
+    app.add_handler(CommandHandler("fbgraphme", fbgraphme_handler))
+    app.add_handler(CommandHandler("fbalbums", fbalbums_handler))
+    app.add_handler(CommandHandler("fbalbum", fbalbum_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
 
     logger.info("Starting bot...")
